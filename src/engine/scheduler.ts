@@ -56,18 +56,20 @@ export class Scheduler {
     Tone.Transport.start();
   }
 
-  // Live: sonify the most recent reading on an interval.
+  // Live: sonify the weather right now. `frame` is called on every tick so it
+  // can read the newest data (the app refetches while live) and blend between
+  // the current and next forecast hour, so the sound drifts with the clock.
   async startLive(
-    channels: Channel[],
-    index: number,
+    frame: () => Map<string, Channel> | null,
     intervalMs = 3000,
     onTick?: () => void,
   ) {
     await Tone.start();
     this.stop();
-    const byId = indexById(channels);
     const tick = () => {
-      this.emit(this.resolve(byId, index));
+      const byId = frame();
+      if (!byId) return;
+      this.emit(this.resolve(byId, 0));
       onTick?.();
     };
     tick();

@@ -10,8 +10,10 @@ export interface Channel {
 }
 
 export interface Dataset {
-  times: string[]; // shared hourly axis
+  times: string[]; // shared axis: ISO hours (forecast) or years (climate)
   channels: Channel[];
+  kind?: "forecast" | "climate";
+  utcOffsetSeconds?: number; // forecast only: location's offset from UTC
 }
 
 export type SoundParam =

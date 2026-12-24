@@ -4,6 +4,14 @@ A browser synthesizer that turns open **climate and air-quality data** into soun
 
 Live demo: _deployed on Cloudflare Pages_ · No API key required — data comes from the free [Open-Meteo](https://open-meteo.com) APIs.
 
+## Three ways to play
+
+- **Timeline** steps through the last day and the next two, one note per hour.
+- **Live** plays the weather right now. It finds the current hour in the location's own time zone, glides between this hour and the next, and refetches the forecast every 15 minutes.
+- **1950→2049** plays a century of summers, one note per year, from the [Open-Meteo Climate API](https://open-meteo.com/en/docs/climate-api) (EC-Earth3P-HR, CMIP6 HighResMIP: simulated history to 2014, projection after). The *Warming* preset sends the 11-year trend of summer highs to pitch, hot days (≥30 °C) to loudness and tropical nights (≥20 °C) to brightness, so you hear the city heat up.
+
+A caption under the display says what you're hearing at each step (time, plus the value of every routed channel).
+
 ## How it works
 
 ```
@@ -33,6 +41,12 @@ Each routing can be inverted (click a cell: off → on → inverted).
 ```bash
 npm install
 npm run dev
+```
+
+## Tests
+
+```bash
+npm test
 ```
 
 ## Build + deploy (Cloudflare Pages)
