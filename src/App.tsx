@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchDataset } from "./data/sources";
+import { currentHourIndex, fetchDataset, liveFrame } from "./data/sources";
+import { fetchClimateDataset, CLIMATE_MODEL_LABEL, CLIMATE_START, CLIMATE_END } from "./data/climate";
 import type { Dataset, MappingMatrix, SoundParam } from "./data/types";
 import { createResolver } from "./engine/mapping";
 import { SCALES, type ScaleName } from "./engine/scales";
-import { PRESETS, DEFAULT_PRESET } from "./engine/presets";
+import { PRESETS, DEFAULT_PRESET, CLIMATE_PRESET } from "./engine/presets";
 import { Synth } from "./audio/synth";
 import { Recorder } from "./audio/recorder";
 import { MidiOut, type MidiPort } from "./audio/midi";
@@ -12,7 +13,33 @@ import { Visualizer, type VizView } from "./ui/Visualizer";
 import { MappingMatrix as MatrixUI } from "./ui/MappingMatrix";
 import { LocationSearch } from "./ui/LocationSearch";
 
+type Mode = "timeline" | "live" | "climate";
+
+const LIVE_REFRESH_MS = 15 * 60 * 1000;
+
+function timeLabel(d: Dataset, i: number): string {
+  const t = d.times[i];
+  if (!t) return "";
+  if (d.kind === "climate") return t;
+  // Forecast times are local wall-clock; format them as-is (no TZ shift).
+  const dt = new Date(`${t}Z`);
+  return dt.toLocaleString("en-GB", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "UTC",
+  });
+}
+
+function fmt(v: number): string {
+  if (!Number.isFinite(v)) return "–";
+  return Math.abs(v) >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10);
+}
+
 const CITIES: Record<string, { latitude: number; longitude: number }> = {
+  Berlin: { latitude: 52.52, longitude: 13.41 },
   London: { latitude: 51.51, longitude: -0.13 },
   "New York": { latitude: 40.71, longitude: -74.01 },
   Tokyo: { latitude: 35.68, longitude: 139.69 },
@@ -29,7 +56,7 @@ export default function App() {
   const [presetId, setPresetId] = useState<string>(DEFAULT_PRESET.id);
   const [scale, setScale] = useState<ScaleName>(DEFAULT_PRESET.scale);
   const [bpm, setBpm] = useState(DEFAULT_PRESET.bpm);
-  const [mode, setMode] = useState<"timeline" | "live">("timeline");
+  const [mode, setMode] = useState<Mode>("timeline");
   const [playing, setPlaying] = useState(false);
   const [head, setHead] = useState(-1);
   const [showPatch, setShowPatch] = useState(false);
@@ -42,6 +69,9 @@ export default function App() {
   const [status, setStatus] = useState("");
 
   const midiRef = useRef<MidiOut | null>(null);
+  const datasetRef = useRef<Dataset | null>(null);
+  datasetRef.current = dataset;
+  const era = mode === "climate" ? "climate" : "forecast";
 
   const synthRef = useRef<Synth | null>(null);
   const schedRef = useRef<Scheduler | null>(null);
@@ -105,19 +135,42 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    setStatus(`loading ${place}…`);
+    setStatus(
+      era === "climate"
+        ? `loading ${CLIMATE_END - CLIMATE_START + 1} years of climate data for ${place}…`
+        : `loading ${place}…`,
+    );
     setDataset(null);
-    fetchDataset(geo, { pastDays: 1, forecastDays: 2 })
+    const load =
+      era === "climate"
+        ? fetchClimateDataset(geo)
+        : fetchDataset(geo, { pastDays: 1, forecastDays: 2 });
+    load
       .then((d) => {
         if (cancelled) return;
         setDataset(d);
-        setStatus(`${place} · ${d.channels.length} channels · ${d.times.length} hours`);
+        setStatus(
+          era === "climate"
+            ? `${place} · summers ${CLIMATE_START}–${CLIMATE_END}`
+            : `${place} · ${d.channels.length} channels · ${d.times.length} hours`,
+        );
       })
       .catch((e) => !cancelled && setStatus(`error: ${e.message}`));
     return () => {
       cancelled = true;
     };
-  }, [geo, place]);
+  }, [geo, place, era]);
+
+  // While Live is playing, refetch the forecast so "now" never goes stale.
+  useEffect(() => {
+    if (!playing || mode !== "live") return;
+    const id = setInterval(() => {
+      fetchDataset(geo, { pastDays: 1, forecastDays: 2 })
+        .then((d) => setDataset(d))
+        .catch(() => {});
+    }, LIVE_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [playing, mode, geo]);
 
   const activeChannels = useMemo(() => {
     if (!dataset) return [];
@@ -125,6 +178,27 @@ export default function App() {
     const active = dataset.channels.filter((c) => ids.has(c.id));
     return active.length ? active : dataset.channels.slice(0, 4);
   }, [dataset, matrix]);
+
+  const changeMode = useCallback(
+    (m: Mode) => {
+      if (playing) return;
+      const wasClimate = mode === "climate";
+      setMode(m);
+      // Climate data has its own channels, so swap to a preset that fits it.
+      if (m === "climate" && !wasClimate) {
+        setMatrix(CLIMATE_PRESET.matrix);
+        setScale(CLIMATE_PRESET.scale);
+        setBpm(CLIMATE_PRESET.bpm);
+        setPresetId(CLIMATE_PRESET.id);
+      } else if (m !== "climate" && wasClimate) {
+        setMatrix(DEFAULT_PRESET.matrix);
+        setScale(DEFAULT_PRESET.scale);
+        setBpm(DEFAULT_PRESET.bpm);
+        setPresetId(DEFAULT_PRESET.id);
+      }
+    },
+    [mode, playing],
+  );
 
   const applyPreset = useCallback((id: string) => {
     const p = PRESETS.find((x) => x.id === id);
@@ -183,18 +257,34 @@ export default function App() {
       setPlaying(true);
       setStatus(record ? "recording…" : "playing…");
 
-      if (mode === "timeline") {
+      if (mode !== "live") {
         await sched.playTimeline(dataset.channels, dataset.times.length, bpm, setHead, () =>
           void finish(recordingRef.current),
         );
       } else {
-        await sched.startLive(dataset.channels, dataset.times.length - 1);
+        const frame = () => (datasetRef.current ? liveFrame(datasetRef.current) : null);
+        const mark = () => datasetRef.current && setHead(currentHourIndex(datasetRef.current));
+        await sched.startLive(frame, 3000, mark);
       }
     },
     [dataset, matrix, scale, mode, bpm, midiOn, midiMute, finish],
   );
 
   const length = dataset?.times.length ?? 0;
+
+  // What you're hearing right now: the time step plus the routed values.
+  const caption = useMemo(() => {
+    if (!dataset) return "";
+    if (head < 0) {
+      return mode === "climate"
+        ? `summers ${CLIMATE_START} → ${CLIMATE_END} · press play to hear ${place.split(",")[0]} warm up`
+        : "";
+    }
+    const parts = activeChannels.map(
+      (c) => `${c.label.toLowerCase()} ${fmt(c.raw[head])}${c.unit ? " " + c.unit : ""}`,
+    );
+    return [timeLabel(dataset, head), ...parts].join(" · ");
+  }, [dataset, head, activeChannels, mode, place]);
 
   return (
     <div className="page">
@@ -210,6 +300,7 @@ export default function App() {
         <div className="screen">
           <Visualizer channels={activeChannels} length={length} head={head} view={view} />
         </div>
+        <div className="caption" aria-live="polite">{caption}</div>
         <div className="viewbar">
           <div className="seg sm" role="group" aria-label="Visualization view">
             {(["lines", "stacked", "bars"] as VizView[]).map((v) => (
@@ -232,15 +323,23 @@ export default function App() {
           )}
           <button className="btn-rec" disabled={!dataset || playing} onClick={() => start(true)}>
             <span className="rec-dot" />
-            {mode === "timeline" ? "Rec + save" : "Rec"}
+            {mode !== "live" ? "Rec + save" : "Rec"}
           </button>
 
           <div className="seg" role="group" aria-label="Playback mode">
-            <button className={mode === "timeline" ? "on" : ""} onClick={() => setMode("timeline")}>
+            <button className={mode === "timeline" ? "on" : ""} disabled={playing} onClick={() => changeMode("timeline")}>
               Timeline
             </button>
-            <button className={mode === "live" ? "on" : ""} onClick={() => setMode("live")}>
+            <button className={mode === "live" ? "on" : ""} disabled={playing} onClick={() => changeMode("live")}>
               Live
+            </button>
+            <button
+              className={mode === "climate" ? "on" : ""}
+              disabled={playing}
+              onClick={() => changeMode("climate")}
+              title="A century of summers from a climate model"
+            >
+              {CLIMATE_START}→{CLIMATE_END}
             </button>
           </div>
 
@@ -272,7 +371,7 @@ export default function App() {
         <div className="module">
           <div className="mod-label">Presets</div>
           <div className="presets">
-            {PRESETS.map((p) => (
+            {PRESETS.filter((p) => (p.kind ?? "forecast") === era).map((p) => (
               <button
                 key={p.id}
                 className={presetId === p.id ? "preset on" : "preset"}
@@ -359,7 +458,11 @@ export default function App() {
 
         <div className="status">{status}</div>
       </div>
-      <div className="footnote">live climate + air-quality data · open-meteo</div>
+      <div className="footnote">
+        {mode === "climate"
+          ? `climate model ${CLIMATE_MODEL_LABEL}: ${CLIMATE_START}–2014 simulated history, 2015–${CLIMATE_END} projection · open-meteo`
+          : "live climate + air-quality data · open-meteo"}
+      </div>
     </div>
   );
 }

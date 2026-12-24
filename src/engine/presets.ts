@@ -8,6 +8,7 @@ export interface Preset {
   scale: ScaleName;
   bpm: number;
   matrix: MappingMatrix;
+  kind?: "forecast" | "climate"; // which data the preset is written for (default forecast)
 }
 
 const r = (channelId: string, param: MappingMatrix[number]["param"], invert = false) => ({
@@ -75,6 +76,22 @@ export const PRESETS: Preset[] = [
       r("ozone", "reverb"),
     ],
   },
+  {
+    id: "warming",
+    label: "Warming",
+    blurb: "A century of summers: the melody climbs as the city heats up",
+    kind: "climate",
+    scale: "minor",
+    bpm: 90,
+    matrix: [
+      r("summer_tmax_trend", "pitch"), // 11-year trend: the rising line you hear
+      r("hot_days", "loudness"), // more ≥30 °C days = louder
+      r("tropical_nights", "brightness"), // hot nights open the filter
+      r("summer_tmax", "pan"), // year-to-year swings wander in stereo
+      r("precip_year", "reverb"), // wetter years = more space
+    ],
+  },
 ];
 
 export const DEFAULT_PRESET = PRESETS[0];
+export const CLIMATE_PRESET = PRESETS.find((p) => p.kind === "climate")!;

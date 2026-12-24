@@ -20,6 +20,12 @@ const DOMAINS: Record<string, [number, number]> = {
   ozone: [0, 240],
   wave_height: [0, 10],
   swell_wave_period: [0, 20],
+  // yearly climate channels (see climate.ts)
+  summer_tmax_trend: [10, 40],
+  summer_tmax: [10, 40],
+  hot_days: [0, 90],
+  tropical_nights: [0, 90],
+  precip_year: [0, 2500],
 };
 
 function localNorm(values: number[]): number[] {
@@ -30,7 +36,7 @@ function localNorm(values: number[]): number[] {
   return values.map((v) => s(v));
 }
 
-function channel(
+export function channel(
   id: string,
   label: string,
   unit: string,
@@ -92,7 +98,11 @@ async function fetchWeather(p: GeoPoint, o: FetchOpts): Promise<Partial<Dataset>
   const channels = Object.entries(WEATHER_FIELDS).map(([key, [label, unit]]) =>
     channel(key, label, unit, "weather", j.hourly[key] ?? []),
   );
-  return { times: j.hourly.time as string[], channels };
+  return {
+    times: j.hourly.time as string[],
+    channels,
+    utcOffsetSeconds: Number(j.utc_offset_seconds ?? 0),
+  };
 }
 
 async function fetchAirQuality(p: GeoPoint, o: FetchOpts): Promise<Channel[]> {
@@ -131,9 +141,11 @@ async function fetchMarine(p: GeoPoint, o: FetchOpts): Promise<Channel[]> {
 }
 
 // Trim every channel to the shortest length so indices stay aligned.
-function align(times: string[], channels: Channel[]): Dataset {
+function align(times: string[], channels: Channel[], utcOffsetSeconds = 0): Dataset {
   const len = Math.min(times.length, ...channels.map((c) => c.raw.length));
   return {
+    kind: "forecast",
+    utcOffsetSeconds,
     times: times.slice(0, len),
     channels: channels
       .filter((c) => c.raw.length >= len && len > 0)
@@ -159,5 +171,37 @@ export async function fetchDataset(p: GeoPoint, o: FetchOpts = {}): Promise<Data
     if (r.status === "fulfilled") channels = channels.concat(r.value);
   }
 
-  return align(times, channels);
+  return align(times, channels, weather.utcOffsetSeconds);
+}
+
+// Index of the hour that contains `now`. Open-Meteo returns local wall-clock
+// times ("2026-12-24T12:00") plus the location's UTC offset.
+export function currentHourIndex(d: Dataset, now: number = Date.now()): number {
+  const off = (d.utcOffsetSeconds ?? 0) * 1000;
+  let best = 0;
+  d.times.forEach((t, i) => {
+    if (Date.parse(`${t}Z`) - off <= now) best = i;
+  });
+  return best;
+}
+
+// A one-step snapshot of every channel at `now`, linearly blended between the
+// current hour and the next one. Feeds Live mode (read at index 0).
+export function liveFrame(d: Dataset, now: number = Date.now()): Map<string, Channel> {
+  const i = currentHourIndex(d, now);
+  const off = (d.utcOffsetSeconds ?? 0) * 1000;
+  const t0 = Date.parse(`${d.times[i]}Z`) - off;
+  const f = Math.max(0, Math.min(1, (now - t0) / 3_600_000));
+  const j = Math.min(i + 1, d.times.length - 1);
+  const lerp = (a: number, b: number) => a + (b - a) * f;
+  return new Map(
+    d.channels.map((c) => [
+      c.id,
+      {
+        ...c,
+        raw: [lerp(c.raw[i], c.raw[j])],
+        normalized: [lerp(c.normalized[i], c.normalized[j])],
+      },
+    ]),
+  );
 }
